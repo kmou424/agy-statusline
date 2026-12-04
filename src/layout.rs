@@ -18,6 +18,7 @@ pub struct FooterOptions {
     pub context: bool,
     pub tokens: bool,
     pub cost: bool,
+    pub quota: bool,
 }
 
 impl Default for FooterOptions {
@@ -31,8 +32,29 @@ impl Default for FooterOptions {
             context: true,
             tokens: true,
             cost: true,
+            quota: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaGroup {
+    Gemini,
+    ThirdParty,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaEntry {
+    pub label: String,
+    pub remaining_fraction: f64,
+    pub reset_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveQuota {
+    pub group: QuotaGroup,
+    pub entries: Vec<QuotaEntry>,
 }
 
 #[derive(Default)]
@@ -47,6 +69,7 @@ pub struct FooterData {
     pub used_percentage: Option<f64>,
     pub model_name: Option<String>,
     pub model_effort: Option<String>,
+    pub quota: Option<ActiveQuota>,
     pub cycle_mode: Option<String>,
     pub sandbox_enabled: bool,
     pub tool_confirmation_pending: bool,
@@ -394,6 +417,68 @@ fn usage_stats(
     stats.join(&format!(" {} ", palette.fg(Dim, "|")))
 }
 
+fn format_reset_duration(secs: i64) -> String {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3_600;
+        if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let minutes = (secs % 3_600) / 60;
+        if minutes > 0 {
+            format!("{hours}h{minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{}m", (secs / 60).max(1))
+    }
+}
+
+fn quota_segment(
+    group: QuotaGroup,
+    entries: &[QuotaEntry],
+    g: &Glyphs,
+    palette: &Palette,
+) -> String {
+    let icon = match group {
+        QuotaGroup::Gemini => g.quota_gemini,
+        QuotaGroup::ThirdParty => g.quota_third_party,
+        QuotaGroup::Other => g.quota_other,
+    };
+    let mut segment = palette.fg(Accent, icon);
+    let mut count = 0;
+    for entry in entries {
+        let Some(label) = cleaned(Some(&entry.label)) else {
+            continue;
+        };
+        count += 1;
+        let fraction = entry.remaining_fraction;
+        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let role = if fraction > 0.40 {
+            Success
+        } else if fraction > 0.15 {
+            Warning
+        } else {
+            Error
+        };
+        segment.push(' ');
+        segment.push_str(&palette.fg(Dim, &label));
+        segment.push(' ');
+        segment.push_str(&palette.fg(role, &format!("{pct}%")));
+        if fraction <= 0.40
+            && let Some(secs) = entry.reset_in_seconds.filter(|&secs| secs > 0)
+        {
+            segment.push_str(&palette.fg(Dim, &format!("({})", format_reset_duration(secs))));
+        }
+    }
+    if count == 0 { String::new() } else { segment }
+}
+
 fn second_row(
     data: &FooterData,
     options: &FooterOptions,
@@ -414,6 +499,18 @@ fn second_row(
         label.push_str(&palette.fg(Dim, &effort));
     }
     let mut model_parts = vec![palette.fg(MdLink, g.model), label.clone()];
+    let quota = data
+        .quota
+        .as_ref()
+        .filter(|quota| options.quota && !quota.entries.is_empty());
+    let mut quota_index = None;
+    if let Some(quota) = quota {
+        let segment = quota_segment(quota.group, &quota.entries, g, palette);
+        if !segment.is_empty() {
+            quota_index = Some(model_parts.len());
+            model_parts.push(segment);
+        }
+    }
     let mut badges = Vec::new();
     let cycle_mode = cleaned(data.cycle_mode.as_deref())
         .map(|mode| mode.to_ascii_lowercase())
@@ -444,10 +541,30 @@ fn second_row(
     if visible_width(&stats) + reserved + 1 > width {
         stats = truncate_to_width(&stats, width.saturating_sub(reserved + 1));
     }
-    let mut identity = model_parts.join(&palette.fg(Dim, " · "));
+    let separator = palette.fg(Dim, " · ");
+    let mut identity = model_parts.join(&separator);
     let stats_width = visible_width(&stats);
     let stats_gap = usize::from(stats_width > 0);
-    if visible_width(&identity) + stats_width + stats_gap > width {
+    let fits = |identity: &str| visible_width(identity) + stats_width + stats_gap <= width;
+    if !fits(&identity)
+        && let Some(idx) = quota_index
+        && let Some(quota) = quota.filter(|quota| quota.entries.len() > 1)
+        && let Some(tightest) = quota
+            .entries
+            .iter()
+            .filter(|entry| cleaned(Some(&entry.label)).is_some())
+            .reduce(|a, b| {
+                if b.remaining_fraction < a.remaining_fraction {
+                    b
+                } else {
+                    a
+                }
+            })
+    {
+        model_parts[idx] = quota_segment(quota.group, std::slice::from_ref(tightest), g, palette);
+        identity = model_parts.join(&separator);
+    }
+    if !fits(&identity) {
         let badges_gap = usize::from(!badges.is_empty());
         identity = truncate_to_width(
             &label,
@@ -541,6 +658,55 @@ mod tests {
         assert_eq!(align("left", "right", 3), "rig");
         assert_eq!(align("界界", "x", 5), "界  x");
         assert_eq!(align("left", "", 2), "le");
+    }
+
+    #[test]
+    fn quota_styles_thresholds_by_fraction_and_only_shows_positive_low_quota_resets() {
+        let palette = Palette::for_scheme(ColorScheme::Terminal);
+        let g = Glyphs::for_mode(ResolvedIconMode::Ascii);
+        for (fraction, role, pct, seconds, countdown) in [
+            (0.401, Success, "40%", Some(60), ""),
+            (0.40, Warning, "40%", Some(4_320), "(1h12m)"),
+            (0.151, Warning, "15%", Some(2_700), "(45m)"),
+            (0.15, Error, "15%", Some(0), ""),
+            (0.15, Error, "15%", Some(-1), ""),
+            (0.15, Error, "15%", None, ""),
+            (0.15, Error, "15%", Some(1), "(1m)"),
+        ] {
+            let entry = QuotaEntry {
+                label: "5H".into(),
+                remaining_fraction: fraction,
+                reset_in_seconds: seconds,
+            };
+            let reset = if countdown.is_empty() {
+                String::new()
+            } else {
+                palette.fg(Dim, countdown)
+            };
+            assert_eq!(
+                quota_segment(QuotaGroup::Gemini, &[entry], g, &palette),
+                format!(
+                    "{} {} {}{reset}",
+                    palette.fg(Accent, "G"),
+                    palette.fg(Dim, "5H"),
+                    palette.fg(role, pct),
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn formats_quota_reset_durations() {
+        for (seconds, label) in [
+            (514_800, "5d23h"),
+            (172_859, "2d"),
+            (4_320, "1h12m"),
+            (7_200, "2h"),
+            (2_700, "45m"),
+            (1, "1m"),
+        ] {
+            assert_eq!(format_reset_duration(seconds), label);
+        }
     }
 
     #[test]

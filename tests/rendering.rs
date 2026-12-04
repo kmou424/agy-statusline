@@ -5,7 +5,7 @@ use std::{
 
 use agy_statusline::{
     icons::ResolvedIconMode::{self, Ascii, Nerd},
-    input::parse_input,
+    input::{QuotaBucket, parse_input},
     layout::{FooterData, FooterOptions, MAX_TERMINAL_WIDTH, build_footer_lines},
     probes::{GitBranch, GitStatus, RuntimeInfo, parse_git_status},
     render_from_input,
@@ -47,9 +47,207 @@ fn renders_the_official_payload_without_duplicate_effort_or_sensitive_fields() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("@ ~/my-project"));
     assert!(lines[0].ends_with("# ##---------- 14.2% · 149.3K/1M"));
-    assert!(lines[1].starts_with("M · Gemini 4 Argon (Medium) · > plan"));
+    assert!(lines[1].starts_with("M · Gemini 4 Argon (Medium) · G 7D 94% · > plan"));
     assert!(lines[1].ends_with("↑ 88.2K | ↓ 61.1K | CH 24.8% | $0.421"));
     assert!(lines.iter().all(|line| visible_width(line) == 111));
+}
+
+#[test]
+fn switches_quota_groups_using_model_name_or_id_in_both_icon_modes() {
+    let options = FooterOptions::default();
+    for (model, ascii_icon, nerd_icon, entries) in [
+        (
+            serde_json::json!({"display_name": "Gemini"}),
+            "G",
+            "\u{F1A0}",
+            "5H 80% 7D 94% A 60% Z 70%",
+        ),
+        (
+            serde_json::json!({"display_name": "Claude"}),
+            "3P",
+            "\u{EAE6}",
+            "5H 51% 7D 75%",
+        ),
+        (
+            serde_json::json!({"display_name": "Custom model", "id": "gPt-5"}),
+            "3P",
+            "\u{EAE6}",
+            "5H 51% 7D 75%",
+        ),
+        (
+            serde_json::json!({"id": "OpenAI"}),
+            "3P",
+            "\u{EAE6}",
+            "5H 51% 7D 75%",
+        ),
+        (
+            serde_json::json!({"id": "Anthropic"}),
+            "3P",
+            "\u{EAE6}",
+            "5H 51% 7D 75%",
+        ),
+    ] {
+        let raw = serde_json::json!({
+            "model": model,
+            "quota": {
+                " \u{1b}[31mGeMiNi-WEEKLY\u{1b}[0m ": {"remaining_fraction": 0.9378},
+                "gemini-5h": {"remaining_fraction": 0.8},
+                "gemini-z": {"remaining_fraction": 0.7},
+                "gemini-a": {"remaining_fraction": 0.6},
+                "3p-weekly": {"remaining_fraction": 0.75},
+                "3p-5h": {"remaining_fraction": 0.505},
+                "other": {"remaining_fraction": 0.99}
+            }
+        })
+        .to_string();
+        for (mode, icon) in [(Ascii, ascii_icon), (Nerd, nerd_icon)] {
+            let output = strip_ansi(&render(&raw, &options, mode));
+            assert!(
+                output.ends_with(&format!(" · {icon} {entries}")),
+                "{output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quota_falls_back_in_group_order_and_can_be_disabled() {
+    for (model, quota, expected) in [
+        (
+            "Claude",
+            serde_json::json!({
+                "gemini-weekly": {"remaining_fraction": 0.9},
+                "3p-5h": {"remaining_fraction": 0.25, "disabled": true},
+                "other": {"remaining_fraction": 0.7}
+            }),
+            "G 7D 90%",
+        ),
+        (
+            "Gemini",
+            serde_json::json!({
+                "gemini-": {"remaining_fraction": 0.7},
+                "3p-weekly": {"remaining_fraction": 0.6},
+                "other": {"remaining_fraction": 0.7}
+            }),
+            "3P 7D 60%",
+        ),
+        (
+            "Gemini",
+            serde_json::json!({
+                "gemini-weekly": {"remaining_amount": 10},
+                "": {"remaining_fraction": 0.9},
+                "custom": {"remaining_fraction": 0.5}
+            }),
+            "Q CUSTOM 50%",
+        ),
+    ] {
+        let raw = serde_json::json!({"model": {"id": model}, "quota": quota}).to_string();
+        assert_eq!(
+            strip_ansi(&render(&raw, &FooterOptions::default(), Ascii)),
+            format!("\nM · {model} · {expected}")
+        );
+        let options = FooterOptions {
+            quota: false,
+            ..FooterOptions::default()
+        };
+        assert_eq!(
+            strip_ansi(&render(&raw, &options, Ascii)),
+            format!("\nM · {model}")
+        );
+    }
+}
+
+#[test]
+fn quota_ignores_non_finite_fractions_and_clamps_finite_fractions() {
+    let mut input = parse_input(
+        r#"{"model":{"id":"Gemini"},"quota":{
+            "gemini-5h":{"remaining_fraction":-0.25},
+            "gemini-weekly":{"remaining_fraction":1.25}
+        }}"#,
+    );
+    let buckets = input.quota.as_mut().unwrap();
+    for (id, fraction) in [
+        ("gemini-nan", f64::NAN),
+        ("gemini-pos-inf", f64::INFINITY),
+        ("gemini-neg-inf", f64::NEG_INFINITY),
+    ] {
+        buckets.insert(
+            id.into(),
+            QuotaBucket {
+                remaining_fraction: Some(fraction),
+                ..QuotaBucket::default()
+            },
+        );
+    }
+    let output = render_from_input(
+        &input,
+        &FooterOptions::default(),
+        &Palette::for_scheme(ColorScheme::Terminal),
+        Ascii,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(strip_ansi(&output), "\nM · Gemini · G 5H 0% 7D 100%");
+}
+
+#[test]
+fn quota_collapses_at_exact_widths_without_exceeding_two_rows() {
+    let options = FooterOptions::default();
+    let mut payload = serde_json::json!({
+        "model": {"display_name": "Gemini 4 Argon (Medium)"},
+        "cycle_mode": "plan",
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.25, "reset_in_seconds": 2700},
+            "gemini-weekly": {"remaining_fraction": 0.15, "reset_in_seconds": 514800},
+            "gemini-extra": {"remaining_fraction": 0.15}
+        },
+        "context_window": {
+            "total_input_tokens": 150000,
+            "total_output_tokens": 1500,
+            "current_usage": {"input_tokens": 30, "cache_read_input_tokens": 70}
+        },
+        "cost": {"total_usd": 1.25}
+    });
+
+    for (mode, model, quota, plan, stats) in [
+        (Ascii, "M", "G", ">", "↑ 150K | ↓ 1.5K | CH 70.0% | $1.250"),
+        (
+            Nerd,
+            "\u{F121}",
+            "\u{F1A0}",
+            "\u{F0E7}",
+            "\u{F093} 150K | \u{F019} 1.5K | \u{F1C0} 70.0% | \u{F155} $1.250",
+        ),
+    ] {
+        let label = "Gemini 4 Argon (Medium)";
+        let full = format!(
+            "{model} · {label} · {quota} 5H 25%(45m) 7D 15%(5d23h) EXTRA 15% · {plan} plan"
+        );
+        let compact = format!("{model} · {label} · {quota} 7D 15%(5d23h) · {plan} plan");
+        let narrow = format!("{label} {plan}");
+        let full_width = visible_width(&full) + 1 + visible_width(stats);
+        let compact_width = visible_width(&compact) + 1 + visible_width(stats);
+        assert!((80..=100).contains(&compact_width));
+        for width in 1..=full_width + 1 {
+            payload["terminal_width"] = width.into();
+            let output = render(&payload.to_string(), &options, mode);
+            let (first, second) = output.split_once('\n').unwrap();
+            assert!(!second.contains('\n'));
+            assert!(visible_width(first) <= width && visible_width(second) <= width);
+            let second = strip_ansi(second);
+            if width >= full_width {
+                assert!(second.starts_with(&full) && second.ends_with(stats));
+            } else if width >= compact_width {
+                assert!(second.starts_with(&compact) && second.ends_with(stats));
+            } else {
+                assert!(!second.contains(&format!(" · {quota} ")));
+                if width == compact_width - 1 {
+                    assert!(second.starts_with(&narrow) && second.ends_with(stats));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -238,6 +436,7 @@ fn adapts_rows_at_each_width_in_both_icon_modes() {
         used_percentage: Some(50.0),
         model_name: Some("Gemini 4 Argon (Medium)".into()),
         model_effort: Some("medium".into()),
+        quota: None,
         cycle_mode: Some("auto".into()),
         sandbox_enabled: true,
         tool_confirmation_pending: true,

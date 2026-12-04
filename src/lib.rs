@@ -14,7 +14,10 @@ use std::{env, ffi::OsString, path::Path, thread, time::Duration};
 
 use icons::{IconMode, ResolvedIconMode};
 use input::{CurrentUsage, StatusLineInput, parse_input};
-use layout::{FooterData, FooterOptions, MAX_TERMINAL_WIDTH, build_footer_lines};
+use layout::{
+    ActiveQuota, FooterData, FooterOptions, MAX_TERMINAL_WIDTH, QuotaEntry, QuotaGroup,
+    build_footer_lines,
+};
 use probes::{GitBranch, GitStatus, RuntimeInfo, git_from_vcs, probe_git, probe_runtime};
 use theme::{Palette, load_agy_color_scheme};
 
@@ -109,6 +112,7 @@ pub fn render_from_input(
                 .find(|name| !name.is_empty())
         }),
         model_effort: model.and_then(|model| model.effort.clone()),
+        quota: active_quota(input),
         cycle_mode: input.cycle_mode.clone(),
         sandbox_enabled: input
             .sandbox
@@ -127,6 +131,75 @@ pub fn render_from_input(
         .unwrap_or(MAX_TERMINAL_WIDTH)
         .min(MAX_TERMINAL_WIDTH);
     build_footer_lines(palette, &data, options, mode, width).join("\n")
+}
+
+fn active_quota(input: &StatusLineInput) -> Option<ActiveQuota> {
+    let quota = input.quota.as_ref()?;
+    let preferred = if input.model.as_ref().is_some_and(|model| {
+        [&model.display_name, &model.id]
+            .into_iter()
+            .flatten()
+            .any(|name| {
+                let name = name.to_lowercase();
+                ["claude", "gpt", "openai", "anthropic"]
+                    .iter()
+                    .any(|provider| name.contains(provider))
+            })
+    }) {
+        QuotaGroup::ThirdParty
+    } else {
+        QuotaGroup::Gemini
+    };
+
+    let (mut gemini, mut third_party, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, bucket) in quota {
+        let Some(fraction) = bucket
+            .remaining_fraction
+            .filter(|f| f.is_finite() && bucket.disabled != Some(true))
+        else {
+            continue;
+        };
+        let id = text::clean(id).to_lowercase();
+        let (entries, suffix) = if let Some(suffix) = id.strip_prefix("gemini-") {
+            (&mut gemini, suffix)
+        } else if let Some(suffix) = id.strip_prefix("3p-") {
+            (&mut third_party, suffix)
+        } else {
+            let suffix = match id.rsplit_once('-') {
+                Some((_, s @ ("5h" | "weekly"))) => s,
+                _ => id.as_str(),
+            };
+            (&mut other, suffix)
+        };
+        let (rank, label) = match suffix {
+            "" => continue,
+            "5h" => (0, "5H".into()),
+            "weekly" => (1, "7D".into()),
+            suffix => (2, suffix.to_ascii_uppercase()),
+        };
+        entries.push((
+            rank,
+            QuotaEntry {
+                label,
+                remaining_fraction: fraction.clamp(0.0, 1.0),
+                reset_in_seconds: bucket.reset_in_seconds,
+            },
+        ));
+    }
+
+    let (group, mut entries) = [
+        (QuotaGroup::Gemini, gemini),
+        (QuotaGroup::ThirdParty, third_party),
+        (QuotaGroup::Other, other),
+    ]
+    .into_iter()
+    .filter(|(_, entries)| !entries.is_empty())
+    .min_by_key(|(group, _)| *group != preferred)?;
+    entries.sort_by(|(rank_a, a), (rank_b, b)| (rank_a, &a.label).cmp(&(rank_b, &b.label)));
+    Some(ActiveQuota {
+        group,
+        entries: entries.into_iter().map(|(_, entry)| entry).collect(),
+    })
 }
 
 fn cache_hit_rate(usage: &CurrentUsage) -> Option<f64> {

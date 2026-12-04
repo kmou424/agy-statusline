@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 
 #[derive(Debug, Default, Deserialize)]
@@ -16,6 +18,8 @@ pub struct StatusLineInput {
     pub tool_confirmation_pending: Option<bool>,
     pub terminal_width: Option<i64>,
     pub cost: Option<CostInfo>,
+    #[serde(default, deserialize_with = "deserialize_quota")]
+    pub quota: Option<BTreeMap<String, QuotaBucket>>,
 }
 
 impl StatusLineInput {
@@ -86,6 +90,42 @@ pub struct CostInfo {
     pub estimated: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct QuotaBucket {
+    pub remaining_fraction: Option<f64>,
+    pub remaining_amount: Option<f64>,
+    pub reset_time: Option<String>,
+    pub reset_in_seconds: Option<i64>,
+    pub disabled: Option<bool>,
+}
+
+fn deserialize_quota<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, QuotaBucket>>, D::Error> {
+    let serde_json::Value::Object(entries) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut map = BTreeMap::new();
+    for (id, value) in entries {
+        let serde_json::Value::Object(fields) = value else {
+            continue;
+        };
+        let bucket = QuotaBucket {
+            remaining_fraction: fields.get("remaining_fraction").and_then(|v| v.as_f64()),
+            remaining_amount: fields.get("remaining_amount").and_then(|v| v.as_f64()),
+            reset_time: fields
+                .get("reset_time")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            reset_in_seconds: fields.get("reset_in_seconds").and_then(|v| v.as_i64()),
+            disabled: fields.get("disabled").and_then(|v| v.as_bool()),
+        };
+        map.insert(id, bucket);
+    }
+    Ok(Some(map))
+}
+
 pub fn parse_input(raw: &str) -> StatusLineInput {
     let raw = raw.trim();
     if raw.starts_with('{') {
@@ -123,5 +163,26 @@ mod tests {
             assert!(input.active_dir().is_none());
             assert!(input.model.is_none());
         }
+    }
+
+    #[test]
+    fn tolerates_null_and_malformed_quota_buckets_without_dropping_payload() {
+        let raw = r#"{
+            "cwd": "/repo",
+            "conversation_title": "Keep Title",
+            "quota": {
+                "gemini-5h": null,
+                "gemini-bad": {"remaining_fraction": "oops", "reset_in_seconds": 99999999999999999999},
+                "gemini-weekly": {"remaining_fraction": 0.75, "reset_in_seconds": 3600}
+            }
+        }"#;
+        let input = parse_input(raw);
+        assert_eq!(input.active_dir(), Some("/repo"));
+        assert_eq!(input.conversation_title.as_deref(), Some("Keep Title"));
+        let quota = input.quota.unwrap();
+        assert!(!quota.contains_key("gemini-5h"));
+        assert!(quota["gemini-bad"].remaining_fraction.is_none());
+        assert_eq!(quota["gemini-weekly"].remaining_fraction, Some(0.75));
+        assert_eq!(quota["gemini-weekly"].reset_in_seconds, Some(3600));
     }
 }
