@@ -2,7 +2,7 @@
 
 Custom status line renderer for Antigravity CLI (`agy`), written in Rust.
 
-Reads `agy`'s `statusLine` JSON payload from `stdin` and renders a `wow-pi`-aligned two-row status line (working directory, Git branch/status, local runtime/framework, 12-cell context bar, model/effort identity, active `agy` mode badges, and token/cache/cost usage) with terminal-width adaptation and `agy` `colorScheme`-aware ANSI styling.
+Reads `agy`'s `statusLine` JSON payload from `stdin` and renders a `wow-pi`-aligned two-row status line with terminal-width adaptation: working directory, Git branch/status, local runtime/framework, a 12-cell context bar, model/effort identity, active `agy` mode badges, and token/cache/cost usage. It shows the active model's remaining `quota` headroom as `5H` / `7D` beside the model name. With `agy`'s `colorScheme` set to `"adaptive"`, it picks `lightColorScheme` or `darkColorScheme` using `AGY_STATUSLINE_APPEARANCE` (`light` or `dark`), then `COLORFGBG`, and falls back to the terminal's 16-color ANSI palette (`Terminal`) when the background is unknown.
 
 The built-in `agy-statusline title` subcommand renders `[<dir_name>] <session_title>` as `agy`'s dynamic terminal window title.
 

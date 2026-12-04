@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{env, fs, path::Path};
 
 use serde::Deserialize;
 
@@ -44,22 +44,92 @@ impl ColorScheme {
     }
 }
 
-pub fn load_agy_color_scheme_from_path(path: &Path) -> ColorScheme {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(rename = "colorScheme")]
-        color_scheme: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalAppearance {
+    Light,
+    Dark,
+}
+
+pub fn detect_terminal_appearance_with<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+) -> Option<TerminalAppearance> {
+    if let Some(appearance) = get_env("AGY_STATUSLINE_APPEARANCE") {
+        match appearance.trim().to_ascii_lowercase().as_str() {
+            "light" => return Some(TerminalAppearance::Light),
+            "dark" => return Some(TerminalAppearance::Dark),
+            _ => {}
+        }
     }
+    let colors = get_env("COLORFGBG")?;
+    let background = colors.rsplit_once(';')?.1.trim();
+    match background.parse::<u8>().ok()? {
+        0..=6 | 8 => Some(TerminalAppearance::Dark),
+        7 | 9..=15 => Some(TerminalAppearance::Light),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThemeSettings {
+    color_scheme: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_scheme_override")]
+    light_color_scheme: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_scheme_override")]
+    dark_color_scheme: Option<String>,
+}
+
+fn deserialize_scheme_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(scheme) => Ok(Some(scheme)),
+        _ => Ok(None),
+    }
+}
+
+impl ThemeSettings {
+    fn resolve(self, get_env: impl Fn(&str) -> Option<String>) -> ColorScheme {
+        let scheme = self.color_scheme.as_deref().unwrap_or_default();
+        if !scheme.trim().eq_ignore_ascii_case("adaptive") {
+            return ColorScheme::parse(scheme);
+        }
+        match detect_terminal_appearance_with(get_env) {
+            Some(TerminalAppearance::Light) => {
+                parse_non_adaptive(self.light_color_scheme.as_deref(), ColorScheme::Light)
+            }
+            Some(TerminalAppearance::Dark) => {
+                parse_non_adaptive(self.dark_color_scheme.as_deref(), ColorScheme::Dark)
+            }
+            None => ColorScheme::Terminal,
+        }
+    }
+}
+
+fn parse_non_adaptive(raw: Option<&str>, default: ColorScheme) -> ColorScheme {
+    let raw = raw.unwrap_or_default().trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("adaptive") {
+        return default;
+    }
+    ColorScheme::parse(raw)
+}
+
+pub fn load_agy_color_scheme_from_path(path: &Path) -> ColorScheme {
+    load_agy_color_scheme_from_path_with(path, |name| env::var(name).ok())
+}
+
+fn load_agy_color_scheme_from_path_with(
+    path: &Path,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> ColorScheme {
     if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return ColorScheme::Terminal;
     }
     fs::read_to_string(path)
         .ok()
         .filter(|data| data.trim_start().starts_with('{'))
-        .and_then(|data| serde_json::from_str::<Settings>(&data).ok())
-        .map_or(ColorScheme::Terminal, |settings| {
-            ColorScheme::parse(&settings.color_scheme)
-        })
+        .and_then(|data| serde_json::from_str::<ThemeSettings>(&data).ok())
+        .map_or(ColorScheme::Terminal, |settings| settings.resolve(get_env))
 }
 
 pub fn load_agy_color_scheme() -> ColorScheme {
@@ -173,6 +243,102 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_override_takes_precedence_when_recognized() {
+        use TerminalAppearance::{Dark, Light};
+
+        for (appearance, colorfgbg, expected) in [
+            (" light ", "15;0", Light),
+            ("DARK", "0;15", Dark),
+            ("invalid", "15;0", Dark),
+            (" \t ", "0;15", Light),
+        ] {
+            assert_eq!(
+                detect_terminal_appearance_with(|name| match name {
+                    "AGY_STATUSLINE_APPEARANCE" => Some(appearance.into()),
+                    "COLORFGBG" => Some(colorfgbg.into()),
+                    _ => None,
+                }),
+                Some(expected),
+                "{appearance:?}, {colorfgbg:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn colorfgbg_uses_the_final_segment_as_background() {
+        use TerminalAppearance::{Dark, Light};
+
+        for (colorfgbg, expected) in [
+            ("15;0", Some(Dark)),
+            ("0;15", Some(Light)),
+            ("15;default;0", Some(Dark)),
+            ("0;7", Some(Light)),
+            ("15;8", Some(Dark)),
+            ("15;", None),
+            ("0;9;;", None),
+            ("15", None),
+            ("0;16", None),
+            ("0;invalid", None),
+            ("invalid", None),
+            ("", None),
+            (";;", None),
+        ] {
+            assert_eq!(
+                detect_terminal_appearance_with(|name| {
+                    (name == "COLORFGBG").then(|| colorfgbg.into())
+                }),
+                expected,
+                "{colorfgbg:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_settings_resolve_to_the_palette_for_each_appearance() {
+        use ColorScheme::{Dark, Light, SolarizedDark, SolarizedLight, Terminal};
+
+        for (raw, expected_light, expected_dark) in [
+            (r#"{"colorScheme":" AdApTiVe "}"#, Light, Dark),
+            (
+                r#"{"colorScheme":"adaptive","lightColorScheme":"Solarized Light","darkColorScheme":"Solarized Dark"}"#,
+                SolarizedLight,
+                SolarizedDark,
+            ),
+            (
+                r#"{"colorScheme":"adaptive","lightColorScheme":" Terminal ","darkColorScheme":"terminal"}"#,
+                Terminal,
+                Terminal,
+            ),
+            (
+                r#"{"colorScheme":"adaptive","lightColorScheme":" adaptive ","darkColorScheme":"Adaptive"}"#,
+                Light,
+                Dark,
+            ),
+            (
+                r#"{"colorScheme":"adaptive","lightColorScheme":"","darkColorScheme":" "}"#,
+                Light,
+                Dark,
+            ),
+        ] {
+            for (appearance, expected) in [
+                (Some("light"), expected_light),
+                (Some("dark"), expected_dark),
+                (None, Terminal),
+            ] {
+                let settings: ThemeSettings = serde_json::from_str(raw).unwrap();
+                assert_eq!(
+                    settings.resolve(|name| match name {
+                        "AGY_STATUSLINE_APPEARANCE" => appearance.map(str::to_owned),
+                        _ => None,
+                    }),
+                    expected,
+                    "{appearance:?}, {raw}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn parses_schema_names_and_styles_semantically() {

@@ -1,6 +1,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -10,7 +11,7 @@ use agy_statusline::{
     probes::{
         GitBranch, detect_runtime_markers, probe_git, probe_runtime, run_command_with_timeout,
     },
-    theme::{ColorScheme, load_agy_color_scheme_from_path},
+    theme::{ColorRole, ColorScheme, Palette, load_agy_color_scheme_from_path},
 };
 
 struct TestDir(PathBuf);
@@ -67,6 +68,50 @@ fn reads_color_scheme_from_the_top_level() {
         dir.write("settings.json", raw);
         assert_eq!(load_agy_color_scheme_from_path(&path), expected);
     }
+}
+
+#[test]
+fn applies_custom_adaptive_schemes_from_settings() {
+    let home = TestDir::new();
+    let settings_dir = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(
+        settings_dir.join("settings.json"),
+        r#"{"colorScheme":"adaptive","lightColorScheme":"Solarized Light","darkColorScheme":"Tokyo Night"}"#,
+    )
+    .unwrap();
+
+    for (appearance, colorfgbg, scheme) in [
+        ("light", "15;0", ColorScheme::SolarizedLight),
+        ("", "15;0", ColorScheme::TokyoNight),
+        ("", "", ColorScheme::Terminal),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agy-statusline"))
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("AGY_STATUSLINE_APPEARANCE", appearance)
+            .env("COLORFGBG", colorfgbg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let model_label = Palette::for_scheme(scheme).fg(ColorRole::Text, "no-model");
+        assert!(stdout.contains(&model_label), "{scheme:?}: {stdout:?}");
+    }
+}
+
+#[test]
+fn ignores_invalid_adaptive_fields_for_a_fixed_scheme() {
+    let dir = TestDir::new();
+    dir.write(
+        "settings.json",
+        r#"{"colorScheme":"dark","lightColorScheme":false,"darkColorScheme":42}"#,
+    );
+    assert_eq!(
+        load_agy_color_scheme_from_path(&dir.path().join("settings.json")),
+        ColorScheme::Dark,
+    );
 }
 
 #[test]
