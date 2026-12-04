@@ -47,7 +47,7 @@ fn renders_the_official_payload_without_duplicate_effort_or_sensitive_fields() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("@ ~/my-project"));
     assert!(lines[0].ends_with("# ##---------- 14.2% · 149.3K/1M"));
-    assert!(lines[1].starts_with("M · Gemini 4 Argon (Medium) · G 7D 94% · > plan"));
+    assert!(lines[1].starts_with("M · Gemini 4 Argon (Medium) · G 7D 94%(6d11h) · > plan"));
     assert!(lines[1].ends_with("↑ 88.2K | ↓ 61.1K | CH 24.8% | $0.421"));
     assert!(lines.iter().all(|line| visible_width(line) == 111));
 }
@@ -224,10 +224,15 @@ fn quota_collapses_at_exact_widths_without_exceeding_two_rows() {
         let full = format!(
             "{model} · {label} · {quota} 5H 25%(45m) 7D 15%(5d23h) EXTRA 15% · {plan} plan"
         );
+        let no_resets =
+            format!("{model} · {label} · {quota} 5H 25% 7D 15% EXTRA 15% · {plan} plan");
         let compact = format!("{model} · {label} · {quota} 7D 15%(5d23h) · {plan} plan");
+        let compact_no_reset = format!("{model} · {label} · {quota} 7D 15% · {plan} plan");
         let narrow = format!("{label} {plan}");
         let full_width = visible_width(&full) + 1 + visible_width(stats);
+        let no_resets_width = visible_width(&no_resets) + 1 + visible_width(stats);
         let compact_width = visible_width(&compact) + 1 + visible_width(stats);
+        let compact_no_reset_width = visible_width(&compact_no_reset) + 1 + visible_width(stats);
         assert!((80..=100).contains(&compact_width));
         for width in 1..=full_width + 1 {
             payload["terminal_width"] = width.into();
@@ -238,11 +243,15 @@ fn quota_collapses_at_exact_widths_without_exceeding_two_rows() {
             let second = strip_ansi(second);
             if width >= full_width {
                 assert!(second.starts_with(&full) && second.ends_with(stats));
+            } else if width >= no_resets_width {
+                assert!(second.starts_with(&no_resets) && second.ends_with(stats));
             } else if width >= compact_width {
                 assert!(second.starts_with(&compact) && second.ends_with(stats));
+            } else if width >= compact_no_reset_width {
+                assert!(second.starts_with(&compact_no_reset) && second.ends_with(stats));
             } else {
                 assert!(!second.contains(&format!(" · {quota} ")));
-                if width == compact_width - 1 {
+                if width == compact_no_reset_width - 1 {
                     assert!(second.starts_with(&narrow) && second.ends_with(stats));
                 }
             }

@@ -444,6 +444,7 @@ fn quota_segment(
     entries: &[QuotaEntry],
     g: &Glyphs,
     palette: &Palette,
+    show_resets: bool,
 ) -> String {
     let icon = match group {
         QuotaGroup::Gemini => g.quota_gemini,
@@ -470,9 +471,7 @@ fn quota_segment(
         segment.push_str(&palette.fg(Dim, &label));
         segment.push(' ');
         segment.push_str(&palette.fg(role, &format!("{pct}%")));
-        if fraction <= 0.40
-            && let Some(secs) = entry.reset_in_seconds.filter(|&secs| secs > 0)
-        {
+        if show_resets && let Some(secs) = entry.reset_in_seconds.filter(|&secs| secs > 0) {
             segment.push_str(&palette.fg(Dim, &format!("({})", format_reset_duration(secs))));
         }
     }
@@ -505,7 +504,7 @@ fn second_row(
         .filter(|quota| options.quota && !quota.entries.is_empty());
     let mut quota_index = None;
     if let Some(quota) = quota {
-        let segment = quota_segment(quota.group, &quota.entries, g, palette);
+        let segment = quota_segment(quota.group, &quota.entries, g, palette, true);
         if !segment.is_empty() {
             quota_index = Some(model_parts.len());
             model_parts.push(segment);
@@ -548,21 +547,49 @@ fn second_row(
     let fits = |identity: &str| visible_width(identity) + stats_width + stats_gap <= width;
     if !fits(&identity)
         && let Some(idx) = quota_index
-        && let Some(quota) = quota.filter(|quota| quota.entries.len() > 1)
-        && let Some(tightest) = quota
+        && let Some(quota) = quota
+    {
+        if quota
             .entries
             .iter()
-            .filter(|entry| cleaned(Some(&entry.label)).is_some())
-            .reduce(|a, b| {
-                if b.remaining_fraction < a.remaining_fraction {
-                    b
-                } else {
-                    a
-                }
-            })
-    {
-        model_parts[idx] = quota_segment(quota.group, std::slice::from_ref(tightest), g, palette);
-        identity = model_parts.join(&separator);
+            .any(|entry| entry.reset_in_seconds.is_some_and(|secs| secs > 0))
+        {
+            model_parts[idx] = quota_segment(quota.group, &quota.entries, g, palette, false);
+            identity = model_parts.join(&separator);
+        }
+        if !fits(&identity)
+            && quota.entries.len() > 1
+            && let Some(tightest) = quota
+                .entries
+                .iter()
+                .filter(|entry| cleaned(Some(&entry.label)).is_some())
+                .reduce(|a, b| {
+                    if b.remaining_fraction < a.remaining_fraction {
+                        b
+                    } else {
+                        a
+                    }
+                })
+        {
+            model_parts[idx] = quota_segment(
+                quota.group,
+                std::slice::from_ref(tightest),
+                g,
+                palette,
+                true,
+            );
+            identity = model_parts.join(&separator);
+            if !fits(&identity) && tightest.reset_in_seconds.is_some_and(|secs| secs > 0) {
+                model_parts[idx] = quota_segment(
+                    quota.group,
+                    std::slice::from_ref(tightest),
+                    g,
+                    palette,
+                    false,
+                );
+                identity = model_parts.join(&separator);
+            }
+        }
     }
     if !fits(&identity) {
         let badges_gap = usize::from(!badges.is_empty());
@@ -661,17 +688,18 @@ mod tests {
     }
 
     #[test]
-    fn quota_styles_thresholds_by_fraction_and_only_shows_positive_low_quota_resets() {
+    fn quota_styles_thresholds_by_fraction_and_shows_positive_resets() {
         let palette = Palette::for_scheme(ColorScheme::Terminal);
         let g = Glyphs::for_mode(ResolvedIconMode::Ascii);
-        for (fraction, role, pct, seconds, countdown) in [
-            (0.401, Success, "40%", Some(60), ""),
-            (0.40, Warning, "40%", Some(4_320), "(1h12m)"),
-            (0.151, Warning, "15%", Some(2_700), "(45m)"),
-            (0.15, Error, "15%", Some(0), ""),
-            (0.15, Error, "15%", Some(-1), ""),
-            (0.15, Error, "15%", None, ""),
-            (0.15, Error, "15%", Some(1), "(1m)"),
+        for (fraction, role, pct, seconds, show_resets, countdown) in [
+            (0.401, Success, "40%", Some(60), true, "(1m)"),
+            (0.401, Success, "40%", Some(60), false, ""),
+            (0.40, Warning, "40%", Some(4_320), true, "(1h12m)"),
+            (0.151, Warning, "15%", Some(2_700), true, "(45m)"),
+            (0.15, Error, "15%", Some(0), true, ""),
+            (0.15, Error, "15%", Some(-1), true, ""),
+            (0.15, Error, "15%", None, true, ""),
+            (0.15, Error, "15%", Some(1), true, "(1m)"),
         ] {
             let entry = QuotaEntry {
                 label: "5H".into(),
@@ -684,7 +712,7 @@ mod tests {
                 palette.fg(Dim, countdown)
             };
             assert_eq!(
-                quota_segment(QuotaGroup::Gemini, &[entry], g, &palette),
+                quota_segment(QuotaGroup::Gemini, &[entry], g, &palette, show_resets),
                 format!(
                     "{} {} {}{reset}",
                     palette.fg(Accent, "G"),
